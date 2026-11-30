@@ -233,11 +233,14 @@ async function main() {
     [],
   );
 
-  // Customer demo account
+  // Clean up any legacy u_customer from users table so it conforms strictly to users_role_check
+  await upsert(`DELETE FROM users WHERE email = 'customer@cravedash.co.uk'`, []);
+
+  // Customer demo account for web/mobile ordering (stored in customers table)
   await upsert(
-    `INSERT INTO users (id, email, password_hash, role, name, restaurant_id)
-     VALUES ('u_customer', 'customer@cravedash.co.uk', $1, 'customer', 'Alice Customer', 'r1')
-     ON CONFLICT (email) DO UPDATE SET password_hash = EXCLUDED.password_hash, status = TRUE`,
+    `INSERT INTO customers (id, restaurant_id, name, email, phone, password_hash, status)
+     VALUES ('cust_1', 'r1', 'Alice Customer', 'customer@cravedash.co.uk', '07700900333', $1, TRUE)
+     ON CONFLICT (id) DO UPDATE SET password_hash = EXCLUDED.password_hash, status = TRUE`,
     [hash],
   );
 
@@ -394,6 +397,18 @@ async function main() {
     );
 
     // 2. Main Branch
+    const branchItem = {
+      id: branchId,
+      name: 'Main Branch',
+      address: r.address || '',
+      phone: r.phone || '',
+      email: ownerEmail,
+      branch_type: 'Main',
+      status: true,
+      tills_need: 1,
+      tills_give: 1,
+    };
+
     await upsert(
       `INSERT INTO branches (id, restaurant_id, name, address, phone, email, branch_type, tills_need, tills_give, status, data)
        VALUES ($1, $2, 'Main Branch', $3, $4, $5, 'Main', 1, 1, TRUE, $6::jsonb)
@@ -413,6 +428,20 @@ async function main() {
         ownerEmail,
         JSON.stringify({ address: r.address, city: r.city, phone: r.phone }),
       ],
+    );
+
+    // Also populate domain_docs (ops/branches) and restaurants.data.branch_list so public storefront and restaurantBranches() find it
+    await upsert(
+      `INSERT INTO domain_docs (restaurant_id, domain, collection, data, updated_at, version)
+       VALUES ($1, 'ops', 'branches', $2::jsonb, NOW(), 1)
+       ON CONFLICT (restaurant_id, domain, collection)
+       DO UPDATE SET data = EXCLUDED.data, updated_at = NOW()`,
+      [r.id, JSON.stringify([branchItem])],
+    );
+
+    await upsert(
+      `UPDATE restaurants SET data = jsonb_set(COALESCE(data, '{}'::jsonb), '{branch_list}', $2::jsonb) WHERE id = $1`,
+      [r.id, JSON.stringify([branchItem])],
     );
 
     // 3. EPOS Till Record

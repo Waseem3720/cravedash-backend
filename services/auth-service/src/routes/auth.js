@@ -1042,7 +1042,20 @@ router.post('/oauth/:provider', createRateLimiter({ windowMs: 15 * 60 * 1000, ma
     const token = id_token || access_token;
     if (!token && !code) throw badRequest('Google id_token or access_token required');
     if (token) {
-      const clientId = process.env.GOOGLE_CLIENT_ID;
+      let clientId = process.env.GOOGLE_CLIENT_ID;
+      if (tenantId) {
+        const { rows: blobRows } = await pool.query(
+          "SELECT data FROM restaurant_blobs WHERE restaurant_id = $1 AND key = 'integrations'",
+          [String(tenantId)],
+        );
+        const integ = blobRows[0]?.data;
+        if (integ && typeof integ === 'object') {
+          const gKeys = integ.google_login?.keys;
+          if (integ.google_login?.enabled !== false && gKeys?.client_id) {
+            clientId = String(gKeys.client_id).trim();
+          }
+        }
+      }
       // Production must name the app the token is for. Without it any app's token would be accepted (SEC-M1).
       if (!clientId && isProduction()) throw unauthorized('Google sign-in is not configured');
       const r = await fetch(`https://oauth2.googleapis.com/tokeninfo?id_token=${encodeURIComponent(token)}`);

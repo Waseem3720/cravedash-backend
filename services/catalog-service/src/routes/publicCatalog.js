@@ -67,7 +67,7 @@ function storyOf(data) {
 
 router.get('/config', asyncHandler(async (req, res) => {
   const restaurant = await restaurantOf(req);
-  const [{ rows: restRows }, { rows: opsRows }, { rows: settingRows }, { rows: areaRows }, { rows: bannerRows }, { rows: businessRows }, { rows: mainBranchRows }] = await Promise.all([
+  const [{ rows: restRows }, { rows: opsRows }, { rows: settingRows }, { rows: areaRows }, { rows: bannerRows }, { rows: businessRows }, { rows: mainBranchRows }, { rows: integRows }] = await Promise.all([
     pool.query('SELECT name, data FROM restaurants WHERE id = $1', [restaurant]),
     pool.query("SELECT data FROM domain_docs WHERE restaurant_id = $1 AND domain = 'ops' AND collection = 'branches'", [restaurant]),
     pool.query('SELECT data FROM restaurant_blobs WHERE restaurant_id = $1 AND key = $2', [restaurant, 'settings_order_settings']),
@@ -76,6 +76,7 @@ router.get('/config', asyncHandler(async (req, res) => {
     // The business setup form (dashboard) saves the story with the rest of the business settings.
     pool.query('SELECT data FROM restaurant_blobs WHERE restaurant_id = $1 AND key = $2', [restaurant, 'settings_business']),
     pool.query('SELECT data FROM restaurant_blobs WHERE restaurant_id = $1 AND key = $2', [restaurant, 'settings_main_branch']),
+    pool.query('SELECT data FROM restaurant_blobs WHERE restaurant_id = $1 AND key = $2', [restaurant, 'integrations']),
   ]);
 
   // Branches: the restaurant record's branch_list and the panel document, merged by id (as shared/src/branches.js does).
@@ -84,7 +85,12 @@ router.get('/config', asyncHandler(async (req, res) => {
   const byId = new Map();
   for (const b of [...fromRestaurant, ...fromPanel]) {
     if (b && b.id !== undefined && b.id !== null && String(b.id) !== '') {
-      byId.set(String(b.id), { id: String(b.id), name: b.name || String(b.id), status: branchOn(b) });
+      byId.set(String(b.id), {
+        id: String(b.id),
+        name: b.name || String(b.id),
+        status: branchOn(b),
+        is_default: Boolean(b.is_default || b.isDefault || b.branch_type === 'Main' || b.type === 'Main'),
+      });
     }
   }
 
@@ -101,6 +107,12 @@ router.get('/config', asyncHandler(async (req, res) => {
   const mainBranchData = mainBranchRows[0] && mainBranchRows[0].data;
   const mainBranch = Array.isArray(mainBranchData) ? mainBranchData[0] || {} : mainBranchData || {};
   const contact = contactOf(businessSettings, mainBranch);
+
+  const integrations = integRows[0] && integRows[0].data && typeof integRows[0].data === 'object' ? integRows[0].data : {};
+  const googleLogin = integrations.google_login;
+  const googleClientId = (googleLogin && googleLogin.enabled !== false && googleLogin.keys && googleLogin.keys.client_id)
+    ? String(googleLogin.keys.client_id).trim()
+    : (process.env.GOOGLE_CLIENT_ID || null);
 
   // The logo is the restaurant's own image (a data URL or a path). Banners are the website banners that are switched on.
   const logo = restRows[0] && restRows[0].data && typeof restRows[0].data.logo === 'string' ? restRows[0].data.logo : null;
@@ -122,6 +134,7 @@ router.get('/config', asyncHandler(async (req, res) => {
     ...contact,
     banners,
     branches: [...byId.values()],
+    google_client_id: googleClientId,
     order_settings: {
       bag_charge_status: flagOn(s.bag_charge_status),
       bag_charge: amountOf(s.bag_charge),
