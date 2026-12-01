@@ -7,6 +7,7 @@ const asyncHandler = require('@cravedash/shared/src/asyncHandler');
 const { restaurantId, branchId, branchScopeFilter, rowInBranchScope } = require('@cravedash/shared/src/authMiddleware');
 const { notFound, badRequest, forbidden } = require('@cravedash/shared/src/errors');
 const { requireBranchService } = require('@cravedash/shared/src/branchServiceGuard');
+const { ensureMainBranch } = require('@cravedash/shared/src/branches');
 const branchCatalog = require('./branchCatalog');
 
 const router = express.Router();
@@ -66,6 +67,29 @@ async function assertBranchRefs(bound, r, body, refs) {
  * opts.dependants: [{ table, column, label }] a delete is refused with 409 while any of these rows exist (SEC-M8).
  * opts.branchScoped: the table has a branch_id column and branch logins are limited to their own branch (Option A).
  */
+async function assignMasterToMainBranch(db, restaurant, table, itemIds, actor) {
+  if (!itemIds.length) return;
+  const { branch } = await ensureMainBranch(db, restaurant);
+  if (!branch || !branch.id) return;
+  const branchIdVal = String(branch.id);
+  if (table === 'products') {
+    for (const productId of itemIds) {
+      await db.query(
+        `INSERT INTO product_branch_assignments (restaurant_id, product_id, branch_id, price, active, assigned_by)
+         VALUES ($1, $2, $3, NULL, TRUE, $4) ON CONFLICT (product_id, branch_id) DO NOTHING`,
+        [restaurant, productId, branchIdVal, actor],
+      );
+    }
+  } else if (table === 'categories') {
+    for (const categoryId of itemIds) {
+      await db.query(
+        `INSERT INTO category_branch_assignments (restaurant_id, category_id, branch_id, active, assigned_by)
+         VALUES ($1, $2, $3, TRUE, $4) ON CONFLICT (category_id, branch_id) DO NOTHING`,
+        [restaurant, categoryId, branchIdVal, actor],
+      );
+    }
+  }
+}
 function mountResource(path, table, opts = {}) {
   const crud = buildCrud(pool, table, { restaurantColumn: 'restaurant_id', jsonColumns: opts.jsonColumns || ['data', 'slots'], ...opts });
   const foreignKeys = opts.foreignKeys || {};
@@ -110,6 +134,23 @@ function mountResource(path, table, opts = {}) {
     if (scoped && req.user?.role !== 'super') body.branch_id = bound || null;
     await assertTenantRefs(pool, r, body, foreignKeys);
     if (bound) await assertBranchRefs(bound, r, body, foreignKeys);
+    if (assignable && (body.branch_id === null || body.branch_id === undefined)) {
+      const client = await pool.connect();
+      let row;
+      try {
+        await client.query('BEGIN');
+        const txCrud = buildCrud(client, table, { restaurantColumn: 'restaurant_id', jsonColumns: opts.jsonColumns || ['data', 'slots'], ...opts });
+        row = await txCrud.create(body, r);
+        await assignMasterToMainBranch(client, r, table, [row.id], req.user?.name || req.user?.email || 'owner');
+        await client.query('COMMIT');
+      } catch (err) {
+        await client.query('ROLLBACK').catch(() => {});
+        throw err;
+      } finally {
+        client.release();
+      }
+      return created(res, row);
+    }
     created(res, await crud.create(body, r));
   }));
 
@@ -352,15 +393,21 @@ router.post('/products/bulk', asyncHandler(async (req, res) => {
   }
 
   const batch = Date.now().toString(36);
+  const importedIds = [];
   const client = await pool.connect();
   try {
     await client.query('BEGIN');
     for (const [index, row] of prepared.entries()) {
+      const id = `prd_${batch}_${index}`;
       await client.query(
         `INSERT INTO products (id, restaurant_id, name, description, category_id, sub_category_id, price, from_price, data, status, visible, branch_id)
          VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, TRUE, TRUE, $10)`,
-        [`prd_${batch}_${index}`, r, row.name, row.description, row.category_id, row.sub_category_id, row.price, row.price, JSON.stringify(row.data), bound || null],
+        [id, r, row.name, row.description, row.category_id, row.sub_category_id, row.price, row.price, JSON.stringify(row.data), bound || null],
       );
+      if (!bound) importedIds.push(id);
+    }
+    if (importedIds.length) {
+      await assignMasterToMainBranch(client, r, 'products', importedIds, req.user?.name || req.user?.email || 'owner');
     }
     await client.query('COMMIT');
   } catch (err) {

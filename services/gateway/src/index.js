@@ -139,8 +139,8 @@ const PUBLIC_API_ROUTES = [
   ['POST', /^\/api\/v1\/engines\/marketplaces\/[^/]+\/webhook\/?$/],
   // Public read-only catalogue for the website. GET only: writes to these paths still need a session.
   ['GET', /^\/api\/v1\/public\/(categories|products|deals|config|addons)(\/[^/]+)?\/?$/],
-  // Postcode and delivery-fee checks (order service). Read-only, no sign-in.
-  ['GET', /^\/api\/v1\/public\/(check-postcode|delivery-fee)\/?$/],
+  // Postcode, delivery-fee and address lookup checks (order service). Read-only, no sign-in.
+  ['GET', /^\/api\/v1\/public\/(check-postcode|delivery-fee|postcode-lookup)\/?$/],
   // Table availability for the website booking form (no login). Booking itself needs a customer session.
   ['GET', /^\/api\/v1\/customer\/reservations\/(availability|settings|tables)\/?$/],
 ];
@@ -221,7 +221,7 @@ app.use(proxy('platform', targets.platform, [
 ]));
 
 app.use(proxy('auth', targets.auth, ['/api/v1/auth', '/api/v1/customer/info', '/api/v1/customer/address', '/api/v1/customer/wish-list', '/api/v1/customer/support', '/api/v1/customer/referral', '/api/v1/customer/loyalty-point', '/api/v1/customer/wallet']));
-app.use(proxy('order', targets.order, ['/api/v1/public/check-postcode', '/api/v1/public/delivery-fee']));
+app.use(proxy('order', targets.order, ['/api/v1/public/check-postcode', '/api/v1/public/delivery-fee', '/api/v1/public/postcode-lookup']));
 app.use(proxy('catalog', targets.catalog, [
   '/api/v1/public',
   '/api/v1/product-assignments',

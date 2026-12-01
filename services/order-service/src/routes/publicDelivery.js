@@ -4,9 +4,12 @@
  * the order route's (customerTotals.js), so the price shown before checkout is the price charged.
  */
 const express = require('express');
+const pool = require('@cravedash/shared/src/db');
 const { ok } = require('@cravedash/shared/src/response');
 const asyncHandler = require('@cravedash/shared/src/asyncHandler');
 const { badRequest } = require('@cravedash/shared/src/errors');
+const { decryptKeysObject } = require('@cravedash/shared/src/secretsCrypto');
+const { getProvider } = require('@cravedash/shared/src/providers');
 const { loadOrderSettings, loadDeliveryAreas } = require('../orderSettings');
 const { matchDeliveryArea, deliveryFee, round2 } = require('../customerTotals');
 
@@ -44,6 +47,43 @@ router.get('/delivery-fee', asyncHandler(async (req, res) => {
     deliverable: Boolean(area),
     delivery_fee: deliveryFee({ orderType: 'delivery', subtotal, settings, area }),
   });
+}));
+
+/** Public postcode lookup for customer address dropdown on the website */
+router.get('/postcode-lookup', asyncHandler(async (req, res) => {
+  const restaurant = restaurantOf(req);
+  const postcode = String(req.query.postcode || '').trim();
+  if (!postcode) throw badRequest('postcode is required');
+
+  const { rows } = await pool.query(
+    'SELECT data FROM restaurant_blobs WHERE restaurant_id = $1 AND key = $2',
+    [restaurant, 'integrations'],
+  );
+  const all = rows[0]?.data;
+  const entry = all?.postcode;
+  if (!entry?.enabled) {
+    return ok(res, { enabled: false, addresses: [] });
+  }
+
+  const keys = decryptKeysObject(entry.keys || {});
+  const provider = getProvider('postcode');
+  if (!provider || typeof provider.lookup !== 'function') {
+    return ok(res, { enabled: false, addresses: [] });
+  }
+
+  try {
+    const result = await provider.lookup(keys, { postcode });
+    ok(res, {
+      enabled: true,
+      ...result,
+    });
+  } catch (err) {
+    ok(res, {
+      enabled: true,
+      error: err.message || 'Lookup failed',
+      addresses: [],
+    });
+  }
 }));
 
 module.exports = router;

@@ -45,9 +45,12 @@ async function assertBranches(r, branchIds) {
   }
 }
 
-/** A branch price is explicit: a number from 0 to 99999.99 with at most two decimals. Nothing falls back silently. */
-function branchPrice(value) {
-  if (value === undefined || value === null || value === '') throw badRequest('price is required: set this branch\'s own price');
+/** A branch price override: when provided, a number from 0 to 99999.99 with at most two decimals; null/empty uses master price. */
+function branchPrice(value, { required = true } = {}) {
+  if (value === undefined || value === null || String(value).trim() === '') {
+    if (!required) return null;
+    throw badRequest('price is required: set this branch\'s own price');
+  }
   const s = String(value).trim();
   const n = Number(s);
   if (!PRICE_RE.test(s) || !Number.isFinite(n) || n < 0 || n > 99999.99) {
@@ -56,9 +59,9 @@ function branchPrice(value) {
   return s;
 }
 
-function overrideValue(value, label) {
+function overrideValue(value, label, opts = {}) {
   if (value === undefined) return undefined;
-  if (label === 'price') return branchPrice(value);
+  if (label === 'price') return branchPrice(value, opts);
   if (value === null) return null;
   const s = String(value).trim();
   if (label === 'image') {
@@ -105,8 +108,8 @@ router.post('/product-assignments', asyncHandler(async (req, res) => {
   const r = restaurantId(req);
   const productIds = idList(req.body?.product_ids, 'product_ids');
   const branchIds = idList(req.body?.branch_ids, 'branch_ids');
-  // The branch price is required and explicit. It applies to every product and branch in this request.
-  const price = branchPrice(req.body?.price);
+  // Branch price override is optional: null/omitted falls back to the master product price.
+  const price = branchPrice(req.body?.price, { required: false });
   await assertBranches(r, branchIds);
   const { rows: masters } = await pool.query(
     'SELECT id FROM products WHERE restaurant_id = $1 AND branch_id IS NULL AND id = ANY($2::text[])',
@@ -145,7 +148,7 @@ router.patch('/product-assignments/:productId/:branchId', asyncHandler(async (re
   assertRestaurantAdmin(req);
   const r = restaurantId(req);
   const body = req.body || {};
-  const price = overrideValue(body.price, 'price');
+  const price = overrideValue(body.price, 'price', { required: false });
   const image = overrideValue(body.image, 'image');
   const active = parseActive(body.active);
   if (price === undefined && image === undefined && active === undefined) throw badRequest('Nothing to change');
@@ -410,7 +413,7 @@ function assertBranchMasterPatch(row, patch) {
 
 /** Applies a permitted branch change to the branch's assignment, never to the master row. */
 async function applyBranchMasterPatch(r, bound, productId, patch) {
-  const price = patch.price !== undefined ? overrideValue(patch.price, 'price') : undefined;
+  const price = patch.price !== undefined ? overrideValue(patch.price, 'price', { required: false }) : undefined;
   const imageSource = patch.image !== undefined ? patch.image : patch.data && patch.data.image !== undefined ? patch.data.image : undefined;
   const image = imageSource !== undefined ? overrideValue(imageSource, 'image') : undefined;
   const activeSource = patch.active !== undefined ? patch.active : patch.status !== undefined ? patch.status : undefined;

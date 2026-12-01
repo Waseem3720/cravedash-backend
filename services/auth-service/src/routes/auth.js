@@ -15,6 +15,7 @@ const { ok, fail } = require('@cravedash/shared/src/response');
 const asyncHandler = require('@cravedash/shared/src/asyncHandler');
 const { AppError, badRequest, unauthorized, forbidden } = require('@cravedash/shared/src/errors');
 const { requireAuth, requireRole, requireCustomer, assertBranchAccess } = require('@cravedash/shared/src/authMiddleware');
+const { isRestaurantBranch } = require('@cravedash/shared/src/branches');
 const { forgetAccount } = require('@cravedash/shared/src/accountStatus');
 const { createRateLimiter } = require('@cravedash/shared/src/rateLimit');
 const { encryptSecret, decryptSecret, decryptKeysObject, isEncrypted } = require('@cravedash/shared/src/secretsCrypto');
@@ -506,16 +507,9 @@ router.post('/users', requireAuth, requireRole('super', 'restaurant'), asyncHand
     assertBranchAccess(req, branchValue);
     if (branchValue) {
       if (role === 'super') throw badRequest('branch_id is not allowed for super accounts');
-      // Super Admin sets the branch list on the restaurant record; the restaurant panel may keep its own copy.
-      const { rows: restRows } = await pool.query('SELECT data FROM restaurants WHERE id = $1', [restaurant_id]);
-      const { rows: branchDocs } = await pool.query(
-        "SELECT data FROM domain_docs WHERE restaurant_id = $1 AND domain = 'ops' AND collection = 'branches'",
-        [restaurant_id],
-      );
-      const fromRestaurant = Array.isArray(restRows[0]?.data?.branch_list) ? restRows[0].data.branch_list : [];
-      const fromPanel = Array.isArray(branchDocs[0]?.data) ? branchDocs[0].data : [];
-      const branches = [...fromRestaurant, ...fromPanel];
-      if (!branches.some((b) => b && String(b.id) === branchValue)) throw badRequest('Branch not found for this restaurant');
+      if (!(await isRestaurantBranch(pool, restaurant_id, branchValue))) {
+        throw badRequest('Branch not found for this restaurant');
+      }
     }
   }
 
@@ -1168,7 +1162,6 @@ router.post('/branch-context/start', requireAuth, requireRole('restaurant'), asy
   if (!branch) throw badRequest('branch_id is required');
   // A real branch login cannot open a branch view. A restaurant admin who is already viewing a branch may switch to another.
   if (req.user.branch_id && !req.user.branch_context) throw forbidden('A branch login cannot open a branch view');
-  const { isRestaurantBranch } = require('@cravedash/shared/src/branches');
   if (!(await isRestaurantBranch(pool, req.user.restaurant_id, branch))) throw forbidden('That branch is not part of your restaurant');
   await auditBranchContext(req, 'branch_context.start', branch);
   ok(res, { viewing: branch });

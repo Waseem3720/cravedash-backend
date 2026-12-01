@@ -11,7 +11,7 @@ const { created } = require('@cravedash/shared/src/response');
 const asyncHandler = require('@cravedash/shared/src/asyncHandler');
 const { requireCustomer } = require('@cravedash/shared/src/authMiddleware');
 const { badRequest } = require('@cravedash/shared/src/errors');
-const { isRestaurantBranch } = require('@cravedash/shared/src/branches');
+const { isRestaurantBranch, defaultBranchOf, ensureMainBranch } = require('@cravedash/shared/src/branches');
 const { priceLinesFromCatalogue, RejectedLine } = require('@cravedash/shared/src/catalogPricing');
 const { priceDealLines } = require('../dealPricing');
 const {
@@ -48,7 +48,12 @@ router.post('/', requireCustomer, asyncHandler(async (req, res) => {
   if (!customer) throw badRequest('Customer account not found for this restaurant');
 
   const body = req.body || {};
-  const branch = body.branch_id ? String(body.branch_id) : 'main';
+  let branch = body.branch_id ? String(body.branch_id).trim() : '';
+  if (!branch) {
+    await ensureMainBranch(pool, restaurant);
+    const def = await defaultBranchOf(pool, restaurant);
+    branch = def ? String(def.id) : 'main';
+  }
   if (branch !== 'main' && !(await isRestaurantBranch(pool, restaurant, branch))) {
     throw badRequest('Unknown branch for this restaurant');
   }

@@ -1,3 +1,4 @@
+const crypto = require('crypto');
 const express = require('express');
 const bcrypt = require('bcryptjs');
 const pool = require('@cravedash/shared/src/db');
@@ -9,6 +10,7 @@ const { notFound, forbidden, badRequest } = require('@cravedash/shared/src/error
 const { restaurantId, branchId } = require('@cravedash/shared/src/authMiddleware');
 const { idempotent } = require('@cravedash/shared/src/idempotency');
 const { clearStripeCache } = require('@cravedash/shared/src/stripeClient');
+const { mainBranchIdFor, isMainBranchRecord, ensureMainBranch } = require('@cravedash/shared/src/branches');
 const stripeOps = require('./stripeOps');
 
 const router = express.Router();
@@ -236,32 +238,95 @@ async function nextRestaurantId() {
   return String(rows[0].next);
 }
 
+function normalizeIncomingBranches(restaurantId, data, { isCreate = false } = {}) {
+  if (!data || !Array.isArray(data.branch_list)) return data;
+  const seen = new Set();
+  const next = [];
+  for (let i = 0; i < data.branch_list.length; i += 1) {
+    const raw = data.branch_list[i];
+    if (!raw || typeof raw !== 'object') continue;
+    const isMain = isMainBranchRecord(raw) || (i === 0 && !data.branch_list.some(isMainBranchRecord));
+    let id = raw.id !== undefined && raw.id !== null ? String(raw.id).trim() : '';
+    if (!id || (isCreate && isMain && id === 'b0')) {
+      id = isMain ? mainBranchIdFor(restaurantId) : `br_${restaurantId}_${crypto.randomBytes(4).toString('hex')}`;
+    }
+    if (seen.has(id)) continue;
+    seen.add(id);
+    next.push({
+      ...raw,
+      id,
+      name: (raw.name && String(raw.name).trim()) || (isMain ? 'Main Branch' : `Branch ${next.length + 1}`),
+      type: raw.type || raw.branch_type || (isMain ? 'Main' : 'Branch'),
+      branch_type: raw.branch_type || raw.type || (isMain ? 'Main' : 'Branch'),
+      is_default: Boolean(raw.is_default || raw.isDefault || isMain),
+      status: raw.status !== false && raw.status !== 0,
+    });
+  }
+  return { ...data, branch_list: next, branches: next.length };
+}
+
 router.post('/restaurants', asyncHandler(async (req, res) => {
   const body = { ...req.body };
   if (!isNonEmptyString(body.name)) throw badRequest('name is required');
-  if (!body.id) body.id = await nextRestaurantId();
-  const prepared = prepareRestaurantBody(body, { data: {} });
-  assertBranchServicesWithinRestaurant(prepared.data);
-  prepared.id = body.id; // prepareRestaurantBody drops id; a create must keep it
-  created(res, flattenRestaurant(await restaurantsCrud.create(prepared, null)));
+
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+    if (!body.id) {
+      const { rows } = await client.query(
+        "SELECT COALESCE(MAX(CAST(REGEXP_REPLACE(id, '^r', '') AS INTEGER)), 0) + 1 AS next FROM restaurants WHERE id ~ '^r?[0-9]+$'",
+      );
+      body.id = String(rows[0].next);
+    }
+    const prepared = prepareRestaurantBody(body, { data: {} });
+    prepared.data = normalizeIncomingBranches(body.id, prepared.data, { isCreate: true });
+    assertBranchServicesWithinRestaurant(prepared.data);
+    prepared.id = body.id; // prepareRestaurantBody drops id; a create must keep it
+
+    const txCrud = buildCrud(client, 'restaurants', { jsonColumns: ['data'], parseRow: flattenRestaurant });
+    await txCrud.create(prepared, null);
+    await ensureMainBranch(client, prepared.id);
+    const finalRow = await txCrud.getById(prepared.id, null);
+    await client.query('COMMIT');
+    created(res, flattenRestaurant(finalRow));
+  } catch (err) {
+    await client.query('ROLLBACK').catch(() => {});
+    throw err;
+  } finally {
+    client.release();
+  }
 }));
 
+async function updateRestaurantTx(id, body) {
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+    const txCrud = buildCrud(client, 'restaurants', { jsonColumns: ['data'], parseRow: flattenRestaurant });
+    const existing = await txCrud.getById(id, null);
+    if (!existing) throw notFound();
+    if (body?.name !== undefined && !isNonEmptyString(body.name)) throw badRequest('name must be a non-empty string');
+    const prepared = prepareRestaurantBody(body, existing);
+    prepared.data = normalizeIncomingBranches(id, prepared.data, { isCreate: false });
+    assertBranchServicesWithinRestaurant(prepared.data);
+    await txCrud.update(id, prepared, null);
+    await ensureMainBranch(client, id);
+    const finalRow = await txCrud.getById(id, null);
+    await client.query('COMMIT');
+    return flattenRestaurant(finalRow);
+  } catch (err) {
+    await client.query('ROLLBACK').catch(() => {});
+    throw err;
+  } finally {
+    client.release();
+  }
+}
+
 router.put('/restaurants/:id', asyncHandler(async (req, res) => {
-  const existing = await restaurantsCrud.getById(req.params.id, null);
-  if (!existing) throw notFound();
-  if (req.body?.name !== undefined && !isNonEmptyString(req.body.name)) throw badRequest('name must be a non-empty string');
-  const prepared = prepareRestaurantBody(req.body, existing);
-  assertBranchServicesWithinRestaurant(prepared.data);
-  ok(res, flattenRestaurant(await restaurantsCrud.update(req.params.id, prepared, null)));
+  ok(res, await updateRestaurantTx(req.params.id, req.body));
 }));
 
 router.patch('/restaurants/:id', asyncHandler(async (req, res) => {
-  const existing = await restaurantsCrud.getById(req.params.id, null);
-  if (!existing) throw notFound();
-  if (req.body?.name !== undefined && !isNonEmptyString(req.body.name)) throw badRequest('name must be a non-empty string');
-  const prepared = prepareRestaurantBody(req.body, existing);
-  assertBranchServicesWithinRestaurant(prepared.data);
-  ok(res, flattenRestaurant(await restaurantsCrud.update(req.params.id, prepared, null)));
+  ok(res, await updateRestaurantTx(req.params.id, req.body));
 }));
 
 /**

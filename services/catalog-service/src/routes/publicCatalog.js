@@ -7,7 +7,7 @@ const pool = require('@cravedash/shared/src/db');
 const { ok } = require('@cravedash/shared/src/response');
 const asyncHandler = require('@cravedash/shared/src/asyncHandler');
 const { badRequest, notFound } = require('@cravedash/shared/src/errors');
-const { isRestaurantBranch } = require('@cravedash/shared/src/branches');
+const { restaurantBranches, isRestaurantBranch, pickDefaultBranch, defaultBranchOf, ensureMainBranch } = require('@cravedash/shared/src/branches');
 const { DEAL_BRANCH_SCOPE_SQL } = require('@cravedash/shared/src/dealScope');
 const { branchProducts } = require('./branchCatalog');
 const { normalizeDealSlots, dealProductLookups } = require('@cravedash/shared/src/dealSlots');
@@ -67,9 +67,10 @@ function storyOf(data) {
 
 router.get('/config', asyncHandler(async (req, res) => {
   const restaurant = await restaurantOf(req);
-  const [{ rows: restRows }, { rows: opsRows }, { rows: settingRows }, { rows: areaRows }, { rows: bannerRows }, { rows: businessRows }, { rows: mainBranchRows }, { rows: integRows }] = await Promise.all([
+  await ensureMainBranch(pool, restaurant);
+  const [{ rows: restRows }, allBranches, { rows: settingRows }, { rows: areaRows }, { rows: bannerRows }, { rows: businessRows }, { rows: mainBranchRows }, { rows: integRows }] = await Promise.all([
     pool.query('SELECT name, data FROM restaurants WHERE id = $1', [restaurant]),
-    pool.query("SELECT data FROM domain_docs WHERE restaurant_id = $1 AND domain = 'ops' AND collection = 'branches'", [restaurant]),
+    restaurantBranches(pool, restaurant),
     pool.query('SELECT data FROM restaurant_blobs WHERE restaurant_id = $1 AND key = $2', [restaurant, 'settings_order_settings']),
     pool.query("SELECT data FROM domain_docs WHERE restaurant_id = $1 AND domain = 'ops' AND collection = 'delivery_areas'", [restaurant]),
     pool.query('SELECT data FROM restaurant_blobs WHERE restaurant_id = $1 AND key = $2', [restaurant, 'banners']),
@@ -79,20 +80,14 @@ router.get('/config', asyncHandler(async (req, res) => {
     pool.query('SELECT data FROM restaurant_blobs WHERE restaurant_id = $1 AND key = $2', [restaurant, 'integrations']),
   ]);
 
-  // Branches: the restaurant record's branch_list and the panel document, merged by id (as shared/src/branches.js does).
-  const fromRestaurant = Array.isArray(restRows[0] && restRows[0].data && restRows[0].data.branch_list) ? restRows[0].data.branch_list : [];
-  const fromPanel = Array.isArray(opsRows[0] && opsRows[0].data) ? opsRows[0].data : [];
-  const byId = new Map();
-  for (const b of [...fromRestaurant, ...fromPanel]) {
-    if (b && b.id !== undefined && b.id !== null && String(b.id) !== '') {
-      byId.set(String(b.id), {
-        id: String(b.id),
-        name: b.name || String(b.id),
-        status: branchOn(b),
-        is_default: Boolean(b.is_default || b.isDefault || b.branch_type === 'Main' || b.type === 'Main'),
-      });
-    }
-  }
+  const defaultBranch = pickDefaultBranch(allBranches);
+  const defaultId = defaultBranch ? String(defaultBranch.id) : null;
+  const branches = allBranches.map((b) => ({
+    id: String(b.id),
+    name: b.name || String(b.id),
+    status: branchOn(b),
+    is_default: defaultId ? String(b.id) === defaultId : Boolean(b.is_default || b.isDefault || b.branch_type === 'Main' || b.type === 'Main'),
+  }));
 
   const s = settingRows[0] && settingRows[0].data && typeof settingRows[0].data === 'object' && !Array.isArray(settingRows[0].data)
     ? settingRows[0].data
@@ -133,7 +128,7 @@ router.get('/config', asyncHandler(async (req, res) => {
     ...story,
     ...contact,
     banners,
-    branches: [...byId.values()],
+    branches,
     google_client_id: googleClientId,
     order_settings: {
       bag_charge_status: flagOn(s.bag_charge_status),
@@ -206,9 +201,13 @@ async function publicProducts(restaurant, branch, { categoryId = null, productId
     }));
 }
 
-/** The branch from the query. It must be a branch of this restaurant, or the request is refused. */
+/** The branch from the query, or the restaurant's default Main Branch when omitted. */
 async function branchOf(req, restaurant) {
-  if (req.query.branch_id === undefined || req.query.branch_id === '') return null;
+  if (req.query.branch_id === undefined || req.query.branch_id === '') {
+    await ensureMainBranch(pool, restaurant);
+    const def = await defaultBranchOf(pool, restaurant);
+    return def ? String(def.id) : null;
+  }
   const branch = String(req.query.branch_id);
   if (!(await isRestaurantBranch(pool, restaurant, branch))) throw badRequest('Unknown branch for this restaurant');
   return branch;

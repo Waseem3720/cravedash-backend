@@ -7,7 +7,7 @@ const asyncHandler = require('@cravedash/shared/src/asyncHandler');
 const { restaurantId, branchId, assertBranchAccess, branchScopeFilter, rowInBranchScope } = require('@cravedash/shared/src/authMiddleware');
 const { notFound, forbidden, badRequest, unauthorized, AppError } = require('@cravedash/shared/src/errors');
 const { requireBranchService } = require('@cravedash/shared/src/branchServiceGuard');
-const { restaurantBranches, isRestaurantBranch } = require('@cravedash/shared/src/branches');
+const { restaurantBranches, isRestaurantBranch, ensureMainBranch, syncBranchesTable } = require('@cravedash/shared/src/branches');
 const { cashByRider } = require('./riderCash');
 
 const router = express.Router();
@@ -461,10 +461,13 @@ router.put('/settings', asyncHandler(async (req, res) => {
 
 router.get('/restaurant', asyncHandler(async (req, res) => {
   const r = rid(req);
+  await ensureMainBranch(pool, r);
   const { rows } = await pool.query('SELECT * FROM restaurants WHERE id = $1', [r]);
   if (!rows[0]) throw notFound('Restaurant not found');
   const bound = branchId(req);
   const row = rows[0];
+  const branches = await restaurantBranches(pool, r);
+  row.data = { ...(row.data || {}), branch_list: branches };
   // A branch login sees only the panel users of its own branch.
   if (row.data && Array.isArray(row.data.users)) {
     const all = row.data.users;
@@ -602,6 +605,7 @@ router.patch('/restaurant/branches/:branchId/services', asyncHandler(async (req,
         WHERE id = $1`,
       [r, JSON.stringify(nextBranches)],
     );
+    await syncBranchesTable(client, r, nextBranches);
     const audit = (action, detail, data) => client.query(
       `INSERT INTO audit_events (id, actor, action, entity_type, entity_id, restaurant_id, detail, data)
        VALUES ($1, $2, $3, 'branch', $4, $5, $6, $7::jsonb)`,
